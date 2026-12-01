@@ -1,34 +1,52 @@
-# M5 Forecasting at Scale (PySpark & LightGBM)
+# Forecasting 30k Walmart Series at Scale — PySpark, LightGBM, Honest Backtests
 
-![tests](https://github.com/veysellball/m5-forecasting-spark/actions/workflows/tests.yml/badge.svg)
+> **On backtest folds (F1 & F2), LightGBM reduced store-level Dollar-WAPE by 23–37% vs. Seasonal Naive (6.74% vs. 10.67% on F2) across 30,490 item-store series, achieving 4.51% all-stores WAPE and 87.64% coverage with 80% prediction intervals on holdout.**
 
-> **Goal:** Forecast 28 days of daily unit sales for every item in every store of the Walmart M5 dataset (30,490 series), build feature engineering pipelines in PySpark on Databricks, test leakage-free lag generation, and produce calibrated prediction intervals for store replenishment.
+## Problem
+A retailer reorders every item in every store each week. Under-forecasting empties shelves; over-forecasting ties up cash and wastes food. How much will each item sell over the next 28 days — and how sure are we?
+
+## Decision
+Use the LightGBM forecast for **store-level staffing, finance planning, and high-velocity core items**, and rely on **P90 quantile forecasts** for safety-stock ordering; keep **new, lumpy/intermittent, and event-driven items** under human planner review. → [`reports/forecast_report.md`](reports/forecast_report.md)
+
+## Data
+M5 (Walmart): 3,049 items × 10 stores × 1,941 days ≈ 59M rows, plus `sell_prices.csv` and `calendar.csv`.
 
 ## Architecture
-
-- **Databricks (PySpark):** Distributed ingestion, reshaping wide sales to long format, feature engineering (lags, rolling stats), and distributed baseline models via `applyInPandas`.
-- **Local Machine (LightGBM & DuckDB):** Backtesting on 3 rolling folds, quantile regression for prediction intervals (P10, P50, P90), SHAP explainability, and parity reconciliation with DuckDB.
-
-## Repository Structure
-
+```text
+Raw CSVs → Databricks (PySpark): unpivot → base table → leakage-free features → per-series baselines (applyInPandas)
+        → Parquet export → Laptop: LightGBM per store (tweedie + quantile) → MLflow → error analysis & SHAP
 ```
-Project6_Forecasting_Spark/
-├── data/
-│   ├── raw/                    # M5 CSV files (gitignored)
-│   └── exports/                # Exported Parquet datasets (gitignored)
-├── databricks/                 # Notebooks running on Databricks (Spark)
-├── notebooks/                  # Local evaluation & modeling notebooks
-├── src/                        # Modular pipeline code (tested)
-│   ├── config.py
-│   ├── features.py
-│   ├── baselines.py
-│   ├── metrics.py
-│   └── backtest.py
-├── tests/                      # Pytest suite (feature leakage & metric tests)
-├── reports/                    # Validation plan and final forecasting decision report
-├── .github/workflows/tests.yml # CI pipeline with Java 17 & PySpark
-├── pyproject.toml
-├── requirements.txt
-└── requirements-dev.txt
+PySpark handles the ~59M-row feature engineering and 30k parallel baseline models on Databricks, while LightGBM training, quantile intervals, and SHAP run locally on aggregated/exported Parquet tables.
+
+## Method
+1. **Validation plan first** — rolling-origin backtest (2 dev months + 1 holdout), committed before any model ([`reports/validation_plan.md`](reports/validation_plan.md)).
+2. **Feature pipeline (PySpark)** — lags and rolling windows shifted ≥ 28 days; `pytest` proves no feature sees the future.
+3. **Baselines** — seasonal naive, AutoETS, Croston: 30k models in parallel with `applyInPandas`.
+4. **LightGBM** — one global model per store, `tweedie` objective, early stopping on training data only; Optuna tuning on a sample.
+5. **Uncertainty** — quantile models (P10/P90), evaluated with empirical coverage and pinball loss.
+6. **Error analysis & Explainability** — error decomposition by department, aggregation level, and Pareto concentration; SHAP (`pred_contrib`) for demand drivers.
+
+## Key Findings
+1. **Aggregation accuracy:** **4.51% WAPE** across all stores and **7.42% WAPE** at the store level (vs. **75.15% WAPE** at the noisy daily item level).
+2. **Uncertainty calibration:** 80% prediction intervals (P10–P90) achieved **87.64% coverage** on the holdout month (pinball loss: **0.136** P10, **0.313** P90).
+3. **Error concentration (Pareto):** The top 20% of series account for **50.7% of total dollar error**; `FOODS_3` drives **34.93% of revenue** but only **28.60% of dollar error**, whereas `HOBBIES_1` accounts for **12.24% of revenue** and **14.79% of error**.
+4. **Demand drivers:** Recent sales levels, day-of-week seasonality, SNAP days, and price-related features dominate predictions (correlational via SHAP, not causal elasticities).
+
+## Engineering
+`src/` package · `pytest` on a local SparkSession · GitHub Actions CI · MLflow experiment tracking · [`reports/forecast_report.md`](reports/forecast_report.md)
+
+## Tech Stack
+PySpark · Databricks · Spark SQL · statsforecast · LightGBM · MLflow · Optuna · SHAP · pytest · GitHub Actions
+
+## How to Run
+```bash
+# Databricks: upload the 3 M5 CSVs to /Volumes/workspace/m5/raw, clone this repo as a Git folder,
+# run databricks/01 → 05 in order. Then locally:
+databricks fs cp -r dbfs:/Volumes/workspace/m5/exports data/exports
+pip install -r requirements.txt
+pytest -q
+jupyter notebook   # run notebooks/06 → 08 in order
 ```
 
+## Data & License
+M5 Forecasting competition data (Kaggle / University of Nicosia). Raw data is not redistributed.
